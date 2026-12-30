@@ -1,0 +1,96 @@
+# Cuts a Dione release with the maven-release-plugin:
+#   release:prepare -> set release version, commit, tag X.Y.Z, bump to next -SNAPSHOT, commit, push
+#   release:perform -> check out the tag, build, sign and publish to Maven Central
+# and then creates a GitHub Release with the jars attached.
+#
+# main is protected by the "main-protection" ruleset, which only deploy keys can bypass.
+# The pushes therefore go through the write deploy key stored in secret RELEASE_DEPLOY_KEY.
+
+name: Dione Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      releaseVersion:
+        description: 'Release version (e.g. 0.9.0). Empty = current pom version without -SNAPSHOT'
+        required: false
+      developmentVersion:
+        description: 'Next development version (e.g. 0.10.0-SNAPSHOT). Empty = next minor snapshot'
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up SSH deploy key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.RELEASE_DEPLOY_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+
+      - name: Set up JDK 11 and Maven Central credentials
+        uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: 'zulu'
+          cache: maven
+          server-id: ossrh # Value of publishingServerId in pom.xml
+          server-username: OSSRH_USERNAME
+          server-password: OSSRH_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: GPG_PASSPHRASE
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: release:prepare
+        id: prepare
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+          DEVELOPMENT_VERSION: ${{ inputs.developmentVersion }}
+        run: |
+          args=()
+          [ -n "$RELEASE_VERSION" ] && args+=("-DreleaseVersion=$RELEASE_VERSION")
+          [ -n "$DEVELOPMENT_VERSION" ] && args+=("-DdevelopmentVersion=$DEVELOPMENT_VERSION")
+          mvn -B release:prepare "${args[@]}"
+          echo "tag=$(grep '^scm.tag=' release.properties | cut -d= -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: release:perform (publish to Maven Central)
+        run: mvn -B release:perform -Dgoals=deploy -Darguments="-Ppublish -DskipTests"
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          OSSRH_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          OSSRH_PASSWORD: ${{ secrets.OSSRH_PASSWORD }}
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            target/checkout/dione-hadoop/target/*.jar \
+            target/checkout/dione-spark/target/*.jar \
+            --title "Dione $TAG" --generate-notes
+
+      # Only undo when prepare itself failed. Once the tag is pushed and perform has run,
+      # artifacts may already be on Maven Central, so that state must be fixed by hand.
+      - name: Roll back failed prepare
+        if: failure() && steps.prepare.outcome == 'failure'
+        run: mvn -B release:rollback || true
